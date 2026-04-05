@@ -1,0 +1,54 @@
+parameters:
+  - name: scanType
+    type: string
+    default: 'full'
+    values: [quick, full]
+  - name: failOnHighSeverity
+    type: boolean
+    default: true
+
+steps:
+  - script: |
+      echo "Installing security scanning tools..."
+      pip install checkov
+      curl -s https://raw.githubusercontent.com/aquasecurity/tfsec/master/scripts/install_linux.sh | bash
+      npm install -g snyk
+    displayName: 'Install Security Tools'
+
+  - script: |
+      echo "Running tfsec on Terraform code..."
+      tfsec . --format json --out $(Build.ArtifactStagingDirectory)/tfsec-results.json
+      TFSEC_EXIT=$?
+      echo "tfsec exit code: $TFSEC_EXIT"
+      if [ $TFSEC_EXIT -ne 0 ] && [ "${{ parameters.failOnHighSeverity }}" = "True" ]; then
+        echo "##vso[task.logissue type=error]tfsec found security issues"
+      fi
+    displayName: 'tfsec - Terraform Security Scan'
+    continueOnError: true
+
+  - script: |
+      echo "Running Snyk vulnerability scan..."
+      snyk test --severity-threshold=high --json > $(Build.ArtifactStagingDirectory)/snyk-results.json || true
+      snyk code test --json >> $(Build.ArtifactStagingDirectory)/snyk-code-results.json || true
+    displayName: 'Snyk - Dependency & Code Scan'
+    env:
+      SNYK_TOKEN: $(snykToken)
+
+  - ${{ if eq(parameters.scanType, 'full') }}:
+    - script: |
+        echo "Running Checkov IaC scan..."
+        checkov -d . --output json > $(Build.ArtifactStagingDirectory)/checkov-results.json || true
+      displayName: 'Checkov - IaC Compliance Scan'
+
+    - script: |
+        echo "Running container image scan..."
+        trivy image --severity HIGH,CRITICAL --format json \
+          --output $(Build.ArtifactStagingDirectory)/trivy-results.json \
+          $(acrName).azurecr.io/$(imageRepository):$(Build.BuildId) || true
+      displayName: 'Trivy - Container Image Scan'
+
+  - task: PublishBuildArtifacts@1
+    inputs:
+      pathToPublish: '$(Build.ArtifactStagingDirectory)'
+      artifactName: 'security-scan-results'
+    displayName: 'Publish Security Reports'

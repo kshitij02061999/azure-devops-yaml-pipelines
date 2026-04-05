@@ -1,0 +1,67 @@
+parameters:
+  - name: environment
+    type: string
+  - name: workingDirectory
+    type: string
+    default: '$(Build.SourcesDirectory)/terraform'
+  - name: serviceConnection
+    type: string
+
+steps:
+  - task: TerraformInstaller@1
+    displayName: 'Install Terraform'
+    inputs:
+      terraformVersion: 'latest'
+
+  - script: |
+      terraform init \
+        -backend-config="key=${{ parameters.environment }}.tfstate" \
+        -backend-config="resource_group_name=$(tfStateRG)" \
+        -backend-config="storage_account_name=$(tfStateSA)" \
+        -backend-config="container_name=tfstate"
+    displayName: 'Terraform Init'
+    workingDirectory: ${{ parameters.workingDirectory }}
+    env:
+      ARM_CLIENT_ID: $(armClientId)
+      ARM_CLIENT_SECRET: $(armClientSecret)
+      ARM_SUBSCRIPTION_ID: $(armSubscriptionId)
+      ARM_TENANT_ID: $(armTenantId)
+
+  - script: |
+      terraform validate
+    displayName: 'Terraform Validate'
+    workingDirectory: ${{ parameters.workingDirectory }}
+
+  - script: |
+      echo "Running tfsec security scan..."
+      tfsec ${{ parameters.workingDirectory }} --format json \
+        --out $(Build.ArtifactStagingDirectory)/tfsec-results.json || true
+    displayName: 'tfsec Security Scan'
+
+  - script: |
+      terraform plan \
+        -var-file="environments/${{ parameters.environment }}.tfvars" \
+        -out=tfplan \
+        -detailed-exitcode
+      PLAN_EXIT=$?
+      if [ $PLAN_EXIT -eq 2 ]; then
+        echo "##vso[task.setvariable variable=hasChanges;isOutput=true]true"
+        echo "Infrastructure changes detected"
+      else
+        echo "##vso[task.setvariable variable=hasChanges;isOutput=true]false"
+        echo "No infrastructure changes"
+      fi
+    displayName: 'Terraform Plan'
+    name: plan
+    workingDirectory: ${{ parameters.workingDirectory }}
+    env:
+      ARM_CLIENT_ID: $(armClientId)
+      ARM_CLIENT_SECRET: $(armClientSecret)
+      ARM_SUBSCRIPTION_ID: $(armSubscriptionId)
+      ARM_TENANT_ID: $(armTenantId)
+
+  - task: PublishBuildArtifacts@1
+    inputs:
+      pathToPublish: '${{ parameters.workingDirectory }}/tfplan'
+      artifactName: 'terraform-plan-${{ parameters.environment }}'
+    displayName: 'Publish Terraform Plan'

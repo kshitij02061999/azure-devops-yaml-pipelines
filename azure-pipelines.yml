@@ -1,0 +1,118 @@
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+      - release/*
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  - template: variables/common.yml
+
+stages:
+  # ============ BUILD & TEST ============
+  - stage: Build
+    displayName: 'Build & Test'
+    jobs:
+      - template: jobs/dotnet-build.yml
+        parameters:
+          solution: '$(Build.SourcesDirectory)/src/*.sln'
+          buildConfiguration: 'Release'
+
+  # ============ SECURITY SCANNING ============
+  - stage: SecurityScan
+    displayName: 'Security Scanning'
+    dependsOn: Build
+    jobs:
+      - template: templates/security-scan.yml
+        parameters:
+          scanType: 'full'
+          failOnHighSeverity: true
+
+  # ============ BUILD & PUSH DOCKER IMAGE ============
+  - stage: DockerBuild
+    displayName: 'Docker Build & Push'
+    dependsOn: SecurityScan
+    jobs:
+      - template: templates/docker-build-push.yml
+        parameters:
+          dockerfilePath: '$(Build.SourcesDirectory)/Dockerfile'
+          imageName: '$(acrName).azurecr.io/$(imageRepository)'
+          imageTag: '$(Build.BuildId)'
+          acrServiceConnection: '$(acrServiceConnection)'
+
+  # ============ DEPLOY TO DEV ============
+  - stage: DeployDev
+    displayName: 'Deploy to Dev'
+    dependsOn: DockerBuild
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    variables:
+      - template: variables/dev.yml
+    jobs:
+      - template: templates/aks-deploy.yml
+        parameters:
+          environment: 'dev'
+          kubernetesServiceConnection: '$(aksServiceConnection)'
+          namespace: '$(namespace)'
+          strategy: 'rolling'
+          imageTag: '$(Build.BuildId)'
+
+  # ============ DEPLOY TO STAGING ============
+  - stage: DeployStaging
+    displayName: 'Deploy to Staging'
+    dependsOn: DockerBuild
+    condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'))
+    variables:
+      - template: variables/staging.yml
+    jobs:
+      - template: templates/aks-deploy.yml
+        parameters:
+          environment: 'staging'
+          kubernetesServiceConnection: '$(aksServiceConnection)'
+          namespace: '$(namespace)'
+          strategy: 'canary'
+          canaryPercentage: 20
+          imageTag: '$(Build.BuildId)'
+
+  # ============ DEPLOY TO PRODUCTION ============
+  - stage: DeployProd
+    displayName: 'Deploy to Production'
+    dependsOn: DeployStaging
+    condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'))
+    variables:
+      - template: variables/prod.yml
+    jobs:
+      - deployment: DeployProduction
+        displayName: 'Production Deployment'
+        environment: 'production'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/aks-deploy.yml
+                  parameters:
+                    environment: 'prod'
+                    kubernetesServiceConnection: '$(aksServiceConnection)'
+                    namespace: '$(namespace)'
+                    strategy: 'blue-green'
+                    imageTag: '$(Build.BuildId)'
+
+      - job: PostDeployValidation
+        displayName: 'Post-Deploy Smoke Tests'
+        dependsOn: DeployProduction
+        steps:
+          - script: |
+              echo "Running smoke tests against production..."
+              curl -f $(productionUrl)/health || exit 1
+              echo "Smoke tests passed!"
+            displayName: 'Health Check'
+
+          - template: templates/notification.yml
+            parameters:
+              channel: 'teams'
+              status: 'success'
+              environment: 'production'

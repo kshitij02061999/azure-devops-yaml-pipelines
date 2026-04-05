@@ -1,0 +1,101 @@
+parameters:
+  - name: environment
+    type: string
+  - name: kubernetesServiceConnection
+    type: string
+  - name: namespace
+    type: string
+  - name: strategy
+    type: string
+    default: 'rolling'
+    values:
+      - rolling
+      - blue-green
+      - canary
+  - name: canaryPercentage
+    type: number
+    default: 20
+  - name: imageTag
+    type: string
+
+steps:
+  # ---- ROLLING UPDATE ----
+  - ${{ if eq(parameters.strategy, 'rolling') }}:
+    - task: KubernetesManifest@1
+      displayName: 'Rolling Deploy to ${{ parameters.environment }}'
+      inputs:
+        action: 'deploy'
+        kubernetesServiceConnection: '${{ parameters.kubernetesServiceConnection }}'
+        namespace: '${{ parameters.namespace }}'
+        manifests: |
+          $(Pipeline.Workspace)/manifests/deployment.yml
+          $(Pipeline.Workspace)/manifests/service.yml
+        containers: '$(acrName).azurecr.io/$(imageRepository):${{ parameters.imageTag }}'
+        strategy: 'none'
+
+  # ---- BLUE-GREEN DEPLOYMENT ----
+  - ${{ if eq(parameters.strategy, 'blue-green') }}:
+    - task: KubernetesManifest@1
+      displayName: 'Deploy Green (new version)'
+      inputs:
+        action: 'deploy'
+        kubernetesServiceConnection: '${{ parameters.kubernetesServiceConnection }}'
+        namespace: '${{ parameters.namespace }}'
+        manifests: '$(Pipeline.Workspace)/manifests/deployment-green.yml'
+        containers: '$(acrName).azurecr.io/$(imageRepository):${{ parameters.imageTag }}'
+
+    - script: |
+        echo "Running health checks on green deployment..."
+        kubectl wait --for=condition=available deployment/$(appName)-green \
+          -n ${{ parameters.namespace }} --timeout=300s
+        echo "Green deployment is healthy"
+      displayName: 'Health Check - Green'
+
+    - task: KubernetesManifest@1
+      displayName: 'Switch traffic to Green'
+      inputs:
+        action: 'deploy'
+        kubernetesServiceConnection: '${{ parameters.kubernetesServiceConnection }}'
+        namespace: '${{ parameters.namespace }}'
+        manifests: '$(Pipeline.Workspace)/manifests/service-switch.yml'
+
+    - script: |
+        echo "Scaling down Blue deployment..."
+        kubectl scale deployment/$(appName)-blue --replicas=0 -n ${{ parameters.namespace }}
+        echo "Blue-Green switch complete"
+      displayName: 'Scale Down Blue'
+
+  # ---- CANARY DEPLOYMENT ----
+  - ${{ if eq(parameters.strategy, 'canary') }}:
+    - task: KubernetesManifest@1
+      displayName: 'Deploy Canary (${{ parameters.canaryPercentage }}%)'
+      inputs:
+        action: 'deploy'
+        kubernetesServiceConnection: '${{ parameters.kubernetesServiceConnection }}'
+        namespace: '${{ parameters.namespace }}'
+        manifests: '$(Pipeline.Workspace)/manifests/deployment-canary.yml'
+        containers: '$(acrName).azurecr.io/$(imageRepository):${{ parameters.imageTag }}'
+        percentage: '${{ parameters.canaryPercentage }}'
+        strategy: 'canary'
+
+    - script: |
+        echo "Monitoring canary for 5 minutes..."
+        sleep 300
+        ERROR_RATE=$(kubectl exec -n ${{ parameters.namespace }} \
+          deploy/prometheus -- promql 'rate(http_requests_total{status=~"5.."}[5m])')
+        echo "Error rate: $ERROR_RATE"
+        if [ $(echo "$ERROR_RATE > 0.05" | bc) -eq 1 ]; then
+          echo "##vso[task.logissue type=error]Canary error rate too high, rolling back"
+          exit 1
+        fi
+      displayName: 'Monitor Canary Metrics'
+
+    - task: KubernetesManifest@1
+      displayName: 'Promote Canary to Full'
+      inputs:
+        action: 'promote'
+        kubernetesServiceConnection: '${{ parameters.kubernetesServiceConnection }}'
+        namespace: '${{ parameters.namespace }}'
+        manifests: '$(Pipeline.Workspace)/manifests/deployment.yml'
+        containers: '$(acrName).azurecr.io/$(imageRepository):${{ parameters.imageTag }}'
+        strategy: 'canary'
